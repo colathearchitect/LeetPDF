@@ -5,13 +5,14 @@ import shutil
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pymupdf
 import pytest
 from PIL import Image, ImageDraw, ImageFont
-from conftest import pixels, raw_streams, scan_image, scan_pdf, text_pdf
+from conftest import RO, pixels, raw_streams, scan_image, scan_pdf, text_pdf
 
-from leetpdf.core import docs, edit, enhance, ocr, paths, printing, stamps
+from leetpdf.core import docs, edit, enhance, ocr, paths, printing, scanedit, stamps
 from leetpdf.core.render import RenderPool, Tile
 
 ROT = (0, 90, 180, 270)
@@ -285,6 +286,223 @@ def test_ocr_skips_digital_and_reruns_cleanly(tmp_path, jobs):
     assert pymupdf.open(b)[0].get_text().count("Contract") == pymupdf.open(a)[0].get_text().count("Contract")
 
 
+LANG_ROWS = {
+    "bul+eng": ["Договорът е сключен на 15.03.2024 г. между страните.", "Плащането се извършва по банков път до тридесет дни.",
+                "Съдържанието на PDF файла на Microsoft Windows."],
+    "deu": ["Der Vertrag wurde am 15.03.2024 in München geschlossen.", "Die Lieferung erfolgt für größere Mengen in zehn Tagen."],
+    "fra": ["Le contrat a été signé à Besançon le 15 mars 2024.", "Le fournisseur livre les pièces dans un délai de dix jours."],
+    "ita": ["Il contratto è stato firmato a Milano il 15 marzo 2024.", "La qualità è più importante della quantità."],
+    "spa": ["El contrato fue firmado en España el 15 de marzo de 2024.", "El camión pequeño es del año de fabricación."]}
+
+
+def lang_scan(path, lang, turn=0):
+    im = Image.new("L", (2480, 3508), 240)
+    d, font = ImageDraw.Draw(im), ImageFont.truetype(r"C:\Windows\Fonts\times.ttf", 50)
+    rows = LANG_ROWS[lang]
+    for i in range(12):
+        d.text((270, 300 + 105 * i), rows[i % len(rows)], font=font, fill=25)
+    return scan_pdf(path, [im.rotate(turn, expand=True)])
+
+
+@needs_models
+@pytest.mark.parametrize("turn", [0, 180])
+@pytest.mark.parametrize("lang", LANG_ROWS)
+def test_ocr_other_languages(tmp_path, lang, turn):
+    got = {w[0] for w in ocr.ocr_page(lang_scan(tmp_path / "s.pdf", lang, turn), 0, None, lang)["words"]}
+    want = {w for r in LANG_ROWS[lang] for w in r.split()}
+    assert len(want & got) >= .9 * len(want), want - got
+
+
+@needs_models
+@pytest.mark.parametrize("lang,old,new", [("deu", "zehn", "zwölf"), ("fra", "dix", "douze"), ("ita", "quantità", "velocità"), ("spa", "pequeño", "español")])
+def test_edit_scan_in_other_languages(tmp_path, jobs, lang, old, new):
+    f, o = lang_scan(tmp_path / "s.pdf", lang), str(tmp_path / "o.pdf")
+    ocr.ocr_file(jobs, f, o, lang=lang)
+    ln = next(x for x in edit.lines(o, 0) if old in x["text"])
+    assert edit.replace_line(o, 0, ln, ln["text"].replace(old, new)) == "scan"
+    d = pymupdf.open(o)
+    assert new in d[0].get_text()
+    ocr.write_layer(d, [{"page": 0, "words": [], "clear": True}])
+    d.save(tmp_path / "gol.pdf")
+    assert any(new in x["text"] for x in edit.scan_lines(str(tmp_path / "gol.pdf"), 0, None, lang))
+
+
+@needs_models
+def test_bulgarian_search_and_edit(tmp_path, jobs):
+    f, o = lang_scan(tmp_path / "s.pdf", "bul+eng"), str(tmp_path / "o.pdf")
+    ocr.ocr_file(jobs, f, o, lang="bul+eng")
+    assert len(edit.search(o, "банков")) == 4
+    ln = next(x for x in edit.lines(o, 0) if "Плащането" in x["text"])
+    assert edit.replace_line(o, 0, ln, ln["text"].replace("тридесет", "четиридесет")) == "scan"
+    d = pymupdf.open(o)
+    assert "четиридесет" in d[0].get_text()
+    ocr.write_layer(d, [{"page": 0, "words": [], "clear": True}])      # se citește de pe foaie, nu din stratul ascuns
+    d.save(tmp_path / "gol.pdf")
+    assert any("четиридесет" in x["text"] for x in edit.scan_lines(str(tmp_path / "gol.pdf"), 0, None, "bul+eng"))
+
+
+def test_ocr_language_is_remembered(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEETPDF_HOME", str(tmp_path))
+    paths.save_json("setari.json", {"tema": "dark"})
+    monkeypatch.setattr(paths, "ocr_languages", lambda: ["bul", "eng", "ron"])
+    assert ocr.language() == "ron+eng" and "fra" not in ocr.languages()
+    ocr.remember("bul+eng")
+    assert ocr.language() == "bul+eng" and paths.load_json("setari.json", {})["tema"] == "dark"
+    ocr.remember("fra")                                                 # model lipsă
+    assert ocr.language() == "ron+eng"
+
+
+def _photo(path, im):
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=75)
+    d = pymupdf.open()
+    p = d.new_page(width=595, height=595 * im.height / im.width)
+    p.insert_image(p.rect, stream=b.getvalue())
+    d.save(path)
+    return str(path)
+
+
+def _font(name, size):
+    return ImageFont.truetype(rf"C:\Windows\Fonts\{name}.ttf", size)
+
+
+def _read(f, lang="ron+eng"):
+    return " ".join(w[0] for w in ocr.ocr_page(f, 0, None, lang)["words"])
+
+
+@needs_models
+def test_ocr_photo_with_text_on_picture(tmp_path):
+    """Un afiș JPEG pus în PDF: titlu mare și rânduri mici, albe, peste o poză întunecată."""
+    soft = np.random.default_rng(3).uniform(20, 110, (24, 18, 3)).astype(np.float32)
+    im = Image.fromarray(np.clip(cv2.resize(soft, (1500, 2100), interpolation=cv2.INTER_CUBIC), 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(im)
+    for y, t, font in ((120, "CONCERT IN PARC", _font("arialbd", 120)), (480, "Duminica 12 iulie, ora 20:30", _font("segoeui", 56)),
+                       (1800, "Telefon: 0269 555 123", _font("arial", 36)), (1900, "Organizator: Teatrul Mare", _font("arial", 32))):
+        d.text((110, y), t, font=font, fill="white")
+    text = _read(_photo(tmp_path / "p.pdf", im))
+    missing = [w for w in ("CONCERT", "iulie", "20:30", "0269", "555", "123", "Teatrul") if w not in text]
+    assert not missing, text
+
+
+SHEET = ["Parterul are o suprafata de 1250 mp", "Depozitare echipamente tehnice", "The ground floor hosts a library",
+         "Acoperis verde cu panouri solare", "Rezistenta la foc este de 90 minute"]
+
+
+def _sheet(path, tilt=0.0, rotate=0):
+    """Planșă de 84 x 119 cm: o imagine la 150 dpi cu titlu, scris de 7 puncte și hașuri, plus un rând digital lung."""
+    im = Image.new("RGB", (4967, 7016), "white")
+    d = ImageDraw.Draw(im)
+    d.text((300, 250), "PLAN PARTER", font=_font("arialbd", 220), fill=(20, 20, 20))
+    for i, t in enumerate(SHEET):
+        for x, y in ((300, 1200), (3300, 6000)):
+            d.text((x, y + 26 * i), t, font=_font("arial", 15), fill=(40, 40, 40))
+    for k in range(0, 1500, 22):
+        d.line((1500 + k, 3000, 1200 + k, 3900), fill=(90, 90, 90), width=2)
+    im = im.rotate(tilt, resample=Image.BICUBIC, fillcolor="white")
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=88)
+    doc = pymupdf.open()
+    p = doc.new_page(width=2384, height=3368)
+    p.insert_image(p.rect, stream=b.getvalue())
+    p.insert_text((1200, 60), "Faculty project, sheet number four, drawn by the design team for the public library competition, spring edition, final",
+                  fontsize=16)
+    p.set_rotation(rotate)
+    doc.save(path)
+    return str(path)
+
+
+@needs_models
+@pytest.mark.parametrize("tilt,rotate", [(0, 0), (1.5, 0), (0, 90)])
+def test_ocr_large_sheet(tmp_path, jobs, tilt, rotate):
+    f, o = _sheet(tmp_path / "p.pdf", tilt, rotate), str(tmp_path / "o.pdf")
+    assert ocr.ocr_file(jobs, f, o) == (1, {})
+    text = pymupdf.open(o)[0].get_text()
+    flat = " ".join(text.split())
+    assert "PLAN PARTER" in flat and text.count("competition") == 1
+    want = [w for t in SHEET for w in t.split()]
+    got = flat.split()
+    assert sum(min(2, got.count(w)) / want.count(w) for w in want) >= .9 * 2 * len(set(want)), flat     # fiecare rând e de două ori
+    assert len(flat) < 750, flat                              # hașurile nu devin litere
+
+
+@needs_models
+def test_ocr_scan_in_strips(tmp_path):
+    im = scan_image().convert("L")
+    doc = pymupdf.open()
+    p = doc.new_page(width=595, height=842)
+    for k in range(8):
+        b = io.BytesIO()
+        im.crop((0, im.height * k // 8, im.width, im.height * (k + 1) // 8)).save(b, "PNG")
+        p.insert_image(pymupdf.Rect(0, 842 * k / 8, 595, 842 * (k + 1) / 8), stream=b.getvalue(), keep_proportion=False)
+    p.insert_text((400, 20), "Registratura 1234 / 2025", fontsize=9)
+    doc.save(tmp_path / "f.pdf")
+    assert "Beneficiarul" in _read(str(tmp_path / "f.pdf"))
+
+
+@needs_models
+def test_ocr_text_page_with_picture_and_outlines(tmp_path):
+    body = "This page has plenty of real text that any program can already select, search and copy. " * 3
+    im = Image.new("RGB", (900, 400), (225, 232, 240))
+    d = ImageDraw.Draw(im)
+    d.text((60, 80), "Opening hours", font=_font("arialbd", 54), fill=(20, 40, 90))
+    d.text((60, 200), "Monday to Friday from 09:00 to 17:30", font=_font("arial", 36), fill=(30, 30, 30))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=85)
+    doc = pymupdf.open()
+    p = doc.new_page()
+    p.insert_textbox((50, 50, 545, 200), body, fontsize=11)
+    doc.save(tmp_path / "t.pdf")
+    assert ocr.ocr_page(str(tmp_path / "t.pdf"), 0)["words"] is None      # fără imagini nu e nimic de citit
+    p.insert_image((100, 300, 500, 478), stream=b.getvalue())
+    doc.save(tmp_path / "m.pdf")
+    text = _read(str(tmp_path / "m.pdf"))
+    assert "Opening" in text and "Monday" in text and "17:30" in text and "plenty" not in text, text
+    lines, more = edit.page_lines(str(tmp_path / "m.pdf"), 0)
+    assert lines and more
+    # text transformat în contururi: se vede, dar nu există ca text
+    doc = pymupdf.open()
+    p = doc.new_page()
+    for i in range(20):
+        p.insert_text((60, 80 + 30 * i), RO[i % 5], fontsize=13, fontfile=r"C:\\Windows\\Fonts\\times.ttf", fontname="T")
+    svg = pymupdf.open("svg", p.get_svg_image(text_as_path=True).encode())
+    out = pymupdf.open("pdf", svg.convert_to_pdf())
+    out[0].insert_text((60, 30), "Document 15 / 2025", fontsize=9)
+    out.save(tmp_path / "c.pdf")
+    assert "Beneficiarul" in _read(str(tmp_path / "c.pdf"))
+
+
+@needs_models
+def test_ocr_dark_screen_and_header(tmp_path):
+    im = Image.new("RGB", (1400, 900), (24, 26, 34))
+    d, rows = ImageDraw.Draw(im), ["Settings", "Dark theme enabled", "Notifications are turned off", "Last backup: 14 March 2025"]
+    for i, t in enumerate(rows):
+        d.text((90, 80 + i * 150), t, font=_font("segoeui", 44), fill=(235, 235, 240) if i % 2 == 0 else (130, 135, 150))
+    text = _read(_photo(tmp_path / "d.pdf", im), "eng")
+    assert all(w in text for r in rows for w in r.split()), text
+    # antet: rânduri mici lângă o siglă, cum au hârtiile oficiale
+    im = Image.new("RGB", (1654, 2339), "white")
+    d = ImageDraw.Draw(im)
+    for k in range(4):
+        d.ellipse((220 + 40 * k, 240, 320 + 40 * k, 340), outline=(90, 90, 90), width=3)
+    head = ["INSTITUTUL", "FACULTATEA DE", "DESEN TEHNIC"]
+    for i, t in enumerate(head):
+        d.text((520, 240 + 32 * i), t, font=_font("arial", 23), fill=(90, 90, 90))
+    for i, t in enumerate(("Tel: 0040213000112, Fax: 0040213000109", "Tel. decanat: 0040213000104")):
+        d.text((960, 240 + 24 * i), t, font=_font("arial", 18), fill=(90, 90, 90))
+    for i in range(14):
+        d.text((220, 500 + 60 * i), "Solicit echivalarea probei promovate în sesiunea din iulie.", font=_font("times", 36), fill=(40, 40, 40))
+    d.text((220, 1400), "Nume " + "." * 120, font=_font("times", 36), fill=(40, 40, 40))
+    text = _read(_photo(tmp_path / "h.pdf", im))
+    assert all(w in text for t in (*head, "0040213000112 0040213000109 0040213000104") for w in t.split()), text
+    assert text.count("echivalarea") == 14 and "ooo" not in text and "eee" not in text
+
+
+def test_words_from_pictures_are_checked():
+    from leetpdf.core.leftover import plausible
+    assert all(map(plausible, ("Contract", "PowerPoint,", "LeetPDF", "IBANs", "IT-65E),", "0269", "Договорът", "s'engage", "că", "I.")))
+    assert not any(map(plausible, ("ooooooocsoes", "(fw(4“dAU", "—", "CONCERTIDE:VARA", "ISâmbaătă", "|", "xkrtw")))
+
+
 # ---------- editare ----------
 
 @pytest.mark.parametrize("rot", ROT)
@@ -401,6 +619,77 @@ def test_edit_scan_image_kinds(tmp_path, kind):
     assert a.min() < 90 and np.median(a) > 240
     if kind in ("1bit", "png"):
         assert len(d[0].get_images()) == 1 and (kind != "1bit" or d[0].get_images()[0][4] == 1)
+
+
+@needs_models
+def test_edit_keeps_bold_on_mixed_line(tmp_path):
+    """Pe un rând cu text normal și aldin, cuvântul nou are grosimea celui înlocuit."""
+    im = Image.new("L", (2480, 1200), 248)
+    d = ImageDraw.Draw(im)
+    for i in range(6):
+        x = 250
+        for t, name in (("Solicit înscrierea probei promovate în ", "times"), ("sesiunea 2025 ", "timesbd"), ("conform cererii", "times")):
+            d.text((x, 150 + 130 * i), t, font=_font(name, 50), fill=30)
+            x += d.textlength(t, font=_font(name, 50))
+    f = scan_pdf(tmp_path / "m.pdf", [im])
+    ln = _scan_line(f, "2025")
+    a, b = next((a, b) for t, a, b in ln["words"] if t == "2025")
+    r = pymupdf.Rect(ln["rect"][0] + a - 1, ln["rect"][1], ln["rect"][0] + b + 1, ln["rect"][3])
+
+    def ink():
+        return (255 - pixels(pymupdf.open(f)[0], 4, r).mean(axis=2)).sum()
+    before = ink()
+    assert edit.replace_line(f, 0, ln, ln["text"].replace("2025", "2052")) == "scan"
+    assert .93 < ink() / before < 1.07
+
+
+@needs_models
+def test_edit_two_places_keeps_the_middle(tmp_path):
+    """Două cuvinte schimbate pe același rând: textul dintre ele rămâne cu pixelii lui."""
+    im = Image.new("L", (2480, 900), 245)
+    d = ImageDraw.Draw(im)
+    for i in range(4):
+        d.text((250, 150 + 150 * i), "Livrarea include 1234 produse verificate si 5678 ambalaje", font=_font("times", 52), fill=30)
+    f = scan_pdf(tmp_path / "d.pdf", [im])
+    ln = _scan_line(f, "1234")
+    at = {t: (a, b) for t, a, b in ln["words"]}
+    r = pymupdf.Rect(ln["rect"][0] + at["produse"][0] - 1, ln["rect"][1] + 1, ln["rect"][0] + at["verificate"][1] + 1, ln["rect"][3] - 1)
+    old = pixels(pymupdf.open(f)[0], 4, r)
+    edit.replace_line(f, 0, ln, ln["text"].replace("1234", "4321").replace("5678", "8765"))
+    now = pixels(pymupdf.open(f)[0], 4, r + (-3, -1, 3, 1))
+    assert cv2.matchTemplate(now.astype(np.uint8), old.astype(np.uint8), cv2.TM_CCOEFF_NORMED).max() > .97       # se poate muta puțin, dar literele sunt aceleași
+    text = " ".join(x["text"] for x in edit.lines(f, 0))
+    assert "4321 produse verificate" in text and "8765 ambalaje" in text
+
+
+def test_edit_font_missing_letter_elsewhere():
+    """„ș” din restul rândului nu scoate din calcul fontul potrivit; ț se compune când lipsește."""
+    if (scanedit.FONTS / "GOTHICB.TTF").exists():
+        assert scanedit._has("GOTHICB.TTF", "modern") and scanedit._has("GOTHICB.TTF", "ședință")
+    plain, dotted = (scanedit._draw(("times.ttf", 1.0, 0), 40, t, 5)[0] for t in ("sat", "saț"))
+    assert dotted.sum() > plain.sum()
+
+
+@needs_models
+@pytest.mark.parametrize("angle", [.21, .33])
+def test_edit_slanted_text(tmp_path, angle):
+    """Cursiv făcut din fontul drept, cum scriu programele de desen: și cuvântul nou iese la fel de înclinat."""
+    a = np.full((900, 2480), 246, np.uint8)
+    for i in range(4):
+        im = Image.new("L", (2480, 900), 0)
+        ImageDraw.Draw(im).text((250, 200 + 150 * i), "Ground floor library with modern windows", font=_font("verdana", 46), fill=255, anchor="ls")
+        m = cv2.warpAffine(np.asarray(im), np.array([[1, -angle, angle * (200 + 150 * i)], [0, 1, 0]], float), (2480, 900))
+        a = np.minimum(a, 246 - (m * .85).astype(np.uint8))
+    f = scan_pdf(tmp_path / "i.pdf", [Image.fromarray(a)])
+    ln = _scan_line(f, "modern")
+    seen, keep = [], scanedit._match
+    try:
+        scanedit._match = lambda *x, **k: seen.append(keep(*x, **k)) or seen[-1]
+        assert edit.replace_line(f, 0, ln, ln["text"].replace("modern", "narrow")) == "scan"
+    finally:
+        scanedit._match = keep
+    file, _, slant = seen[-1][0]
+    assert file.startswith("verdana") and (slant and abs(slant - angle) < .05 or file == "verdanai.ttf" and angle < .3), seen[-1]
 
 
 @needs_models

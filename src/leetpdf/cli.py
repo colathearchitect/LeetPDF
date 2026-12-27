@@ -25,7 +25,7 @@ def _parser():
         return flags, kw
     src, dst = a("src", help="PDF or folder"), a("dst", help="output PDF or folder")
     pages, pw = a("--pages", help="e.g. 1-3,7,10-"), a("--password")
-    ocr = [a("--lang", default="ron+eng"), a("--force", action="store_true"),
+    ocr = [a("--lang", default="ron+eng", help="ron, eng, bul, fra, deu, ita, spa, or several joined with +"), a("--force", action="store_true"),
            a("--no-deskew", action="store_true"), a("--no-despeckle", action="store_true"), a("--no-contrast", action="store_true")]
     stamp = [a("--preset", help="stamp saved in the app"), a("--image"), a("--text", default=""),
              a("--x", type=float, help="mm from the left"), a("--y", type=float, help="mm from the top"),

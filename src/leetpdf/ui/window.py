@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QFr
                                QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
-from .. import DONATE
+from .. import DONATE, __version__
 from ..core import docs, paths, printing, stamps, tools, winassoc
 from ..core.docs import IMAGE_EXT, NeedPassword, parse_pages
 from ..core.jobs import Cancelled, Jobs
@@ -29,6 +29,14 @@ from .viewer import FULL, Viewer
 
 LOGO = str(Path(__file__).with_name("logo.png"))
 SIDE_L, SIDE_R, BAR_H, M = 184, 250, 54, 6    # lățimile panourilor, înălțimea barei, spațiul din jur
+
+
+def _find_tools(text):
+    """Uneltele care conțin toate cuvintele scrise; întâi cele care le au chiar în nume."""
+    q = text.lower().split()
+    hits = [t for t in TOOLS if all(w in f"{t[1]} {t[3]} {t[5]}".lower() for w in q)]
+    return [t[0] for t in sorted(hits, key=lambda t: not all(w in t[1].lower() for w in q))]
+
 
 
 class Stage(QWidget):
@@ -490,15 +498,20 @@ class Window(Extra, QMainWindow):
         brand.addWidget(mark)
         brand.addWidget(self.brand)
         brand.addStretch()
-        rl.addLayout(brand)
+        corner = QGridLayout()      # versiunea stă în colț, fără să mute numele din mijloc
+        corner.setContentsMargins(0, 0, 11, 0)
+        corner.addLayout(brand, 0, 0)
+        self.version = QLabel(f"v{__version__}", objectName="version")
+        corner.addWidget(self.version, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rl.addLayout(corner)
         self.work.build(self.view, bar, self.leftp, self.rightp)
         self.fullbar = FullBar(self.view, self.leave_full)
         self.view.soloLeft.connect(self.leave_full)
 
     def _filter_tools(self, text):
-        q, seen = text.lower().split(), set()
-        for key, name, _, tip, _, group in TOOLS:
-            hit = all(w in f"{name} {tip} {group}".lower() for w in q)
+        hits, seen = set(_find_tools(text)), set()
+        for key, _, _, _, _, group in TOOLS:
+            hit = key in hits
             self.tool[key].setVisible(hit)
             if hit:
                 seen.add(group)
@@ -525,7 +538,12 @@ class Window(Extra, QMainWindow):
         foot.addStretch()
         outer.addLayout(foot)
         self.author = QLabel("Made by colathearchitect", objectName="cardText")
-        outer.addWidget(self.author, 0, Qt.AlignmentFlag.AlignHCenter)
+        last = QGridLayout()
+        last.setContentsMargins(14, 0, 14, 0)
+        last.addWidget(self.author, 0, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.home_version = QLabel(f"v{__version__}", objectName="version")
+        last.addWidget(self.home_version, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        outer.addLayout(last)
         outer.addSpacing(8)
         page = QWidget(objectName="home")
         area.setWidget(page)
@@ -563,7 +581,15 @@ class Window(Extra, QMainWindow):
         lay.addLayout(head)
         lay.addSpacing(18)
         lay.addWidget(self._default_banner())
-        lay.addWidget(QLabel("Tools", objectName="h2"))
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Tools", objectName="h2"))
+        top.addStretch()
+        self.home_find = QLineEdit(objectName="field", placeholderText="Find a tool", clearButtonEnabled=True)
+        self.home_find.setMinimumWidth(300)
+        self.home_find.setMinimumHeight(32)
+        top.addWidget(self.home_find)
+        lay.addLayout(top)
+        cards, rows = {}, {}
         grid = QGridLayout()
         grid.setSpacing(12)
         info = {t[0]: t for t in TOOLS}
@@ -586,6 +612,7 @@ class Window(Extra, QMainWindow):
             cl.addStretch()
             c.clicked.connect(lambda *_, k=key, need=need: self._from_home(k, need))
             grid.addWidget(c, n // 4, n % 4)
+            cards[key] = c
         for k in range(4):
             grid.setColumnStretch(k, 1)
         lay.addLayout(grid)
@@ -603,7 +630,12 @@ class Window(Extra, QMainWindow):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda *_, k=t[0], need=t[4]: self._from_home(k, need))
             rg.addWidget(b, n // 4, n % 4)
+            rows[t[0]] = b
+        for k in range(4):
+            rg.setColumnStretch(k, 1)
         rest.hide()
+        none = QLabel("No tool found. Try another word.", objectName="muted")
+        none.hide()
 
         def toggle():
             rest.setVisible(rest.isHidden())
@@ -611,6 +643,30 @@ class Window(Extra, QMainWindow):
         more.clicked.connect(toggle)
         self.more_tools = more
         lay.addWidget(rest)
+        lay.addWidget(none)
+        self.home_tools = {**cards, **rows}
+
+        def search(text):
+            """Cât timp e scris ceva se văd numai uneltele potrivite, din toate; golit, ecranul revine cum era."""
+            hits = _find_tools(text)
+            for box, layout in ((cards, grid), (rows, rg)):
+                for b in box.values():
+                    layout.removeWidget(b)
+                    b.setVisible(False)
+                for n, key in enumerate(k for k in (hits if text.strip() else box) if k in box):
+                    layout.addWidget(box[key], n // 4, n % 4)
+                    box[key].setVisible(True)
+            on = bool(text.strip())
+            more.setVisible(not on)
+            rest.setVisible(any(k in rows for k in hits) if on else "fewer" in more.text())
+            none.setVisible(on and not hits)
+        self.home_find.textChanged.connect(search)
+
+        def first():
+            hits = _find_tools(self.home_find.text())
+            if self.home_find.text().strip() and hits:
+                self.home_tools[hits[0]].click()
+        self.home_find.returnPressed.connect(first)
         lay.addSpacing(14)
         self.recent_title = QLabel("Recent", objectName="h2")
         self.forget = QPushButton("Clear history", objectName="ghost",
@@ -729,7 +785,8 @@ class Window(Extra, QMainWindow):
         key("Ctrl+W", lambda: self.s and self.close_tab(self.s))
         key("Ctrl+Tab", lambda: self._cycle(1))
         key("Ctrl+Shift+Tab", lambda: self._cycle(-1))
-        key("Ctrl+F", lambda: self.s and (self.leave_full(), self.find.setFocus(), self.find.selectAll()))
+        key("Ctrl+F", lambda: (self.leave_full(), self.find.setFocus(), self.find.selectAll()) if self.s
+            else (self.home_find.setFocus(), self.home_find.selectAll()))
 
     def full_screen(self):
         """Numai foaia, pe tot ecranul. F11 sau Esc pentru ieșire."""
@@ -1183,7 +1240,7 @@ class Window(Extra, QMainWindow):
         self._update()
 
     def _load_lines(self, page):
-        from ..core import edit
+        from ..core import edit, ocr
         key = (self.view.gen, page)
         if not self.s or page in self.view.lines or key in self.lines_wanted:
             return
@@ -1193,8 +1250,20 @@ class Window(Extra, QMainWindow):
         def got(r, error):
             lines, scan = r or ([], False)
             if key[0] == self.view.gen and scan and self.view.mode == "edit" and page in self.view._visible():
-                self.say("Reading the text on this scanned page…")
-                self.quiet(read, edit.scan_lines, path, page, pw)
+                lang = ocr.language()
+                if lines:                      # textul adevărat se poate edita imediat; cel din imagini vine după
+                    self.view.lines[page] = lines
+                    self.view.viewport().update()
+                self.say(f"Reading the images on this page in {ocr.LANGS[lang]}. Recognize Text (OCR) changes the language." if lines else
+                         f"Reading this scanned page in {ocr.LANGS[lang]}. Recognize Text (OCR) changes the language.")
+
+                def go():                       # o planșă mare se împarte între procese
+                    try:
+                        words = ocr.recognize(self.jobs, path, [page], pw, lang=lang)[0][0]["words"] or []
+                        self.finished.emit(read, self.jobs.pool.submit(edit.scan_lines, path, page, pw, lang, words).result(), None, False)
+                    except Exception as e:
+                        self.finished.emit(read, None, e, False)
+                threading.Thread(target=go, daemon=True).start()
                 return
             self.lines_wanted.discard(key)
             if key[0] == self.view.gen and error is None and not scan:
@@ -1203,7 +1272,7 @@ class Window(Extra, QMainWindow):
         def read(lines, error):
             self.lines_wanted.discard(key)
             if key[0] == self.view.gen:
-                self.view.lines[page] = lines or []
+                self.view.lines[page] = lines or self.view.lines.get(page, [])
                 if self.view.mode == "edit":
                     self.say(_human(error) if error else "Click the line you want to change" if lines
                              else "No readable text was found on this page")
@@ -1378,7 +1447,7 @@ class Window(Extra, QMainWindow):
     # ---------- OCR și căutare ----------
 
     def ocr(self):
-        from ..core.ocr import recognize, write_layer_to
+        from ..core.ocr import recognize, remember, write_layer_to
         v = dialogs.ocr(self)
         if not v:
             return
@@ -1387,6 +1456,7 @@ class Window(Extra, QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, "OCR", str(e))
             return
+        remember(v["lang"])
         s = self.s
 
         def done(r):

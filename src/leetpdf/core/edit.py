@@ -139,9 +139,9 @@ def page_lines(path, pno, password=None) -> tuple[list[dict], bool]:
         doc.close()
 
 
-def scan_lines(path, pno, password=None, lang="ron+eng") -> list[dict]:
+def scan_lines(path, pno, password=None, lang="ron+eng", words=None) -> list[dict]:
     """Citește o pagină scanată fără să schimbe documentul; textul recunoscut se scrie abia la prima modificare."""
-    words = ocr.ocr_page(path, pno, password, lang)["words"] or []
+    words = (ocr.ocr_page(path, pno, password, lang)["words"] if words is None else words) or []
     doc = open_doc(path, password)
     try:
         page = doc[pno]

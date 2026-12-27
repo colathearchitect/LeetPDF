@@ -292,6 +292,22 @@ def test_edit_pages_undo_redo_save(win, tmp_path, monkeypatch):
     assert not win.boxes, win.boxes
 
 
+def test_ocr_dialog_languages(win, monkeypatch):
+    from leetpdf.core import ocr, paths
+    from leetpdf.ui import dialogs
+    if len(ocr.languages()) < len(ocr.LANGS):
+        pytest.skip("lipsesc modelele")
+    monkeypatch.setattr(ocr, "language", lambda: "bul+eng")
+    seen = {}
+
+    def run(form):
+        x = form.w["lang"]
+        seen.update(all=[x.itemText(i) for i in range(x.count())], now=x.currentData())
+    monkeypatch.setattr(dialogs.Form, "run", run)
+    dialogs.ocr(win)
+    assert seen["now"] == "bul+eng" and seen["all"] == list(ocr.LANGS.values())
+
+
 def test_ocr_then_search(win, tmp_path, monkeypatch):
     from leetpdf.core import paths
     from leetpdf.ui import dialogs
@@ -833,6 +849,51 @@ def test_donate_link_opens_only_on_click(win, monkeypatch):
     assert win.author.y() > win.donate.y()
     win.donate.click()
     assert seen == ["https://ko-fi.com/colathearchitect"]
+
+
+def test_find_a_tool_on_home(win, monkeypatch):
+    ran = []
+    monkeypatch.setattr(win, "_from_home", lambda k, need: ran.append(k))
+    win.activate(None)
+    from leetpdf.ui.window import HOME_TOOLS
+    shown = lambda: {k for k, b in win.home_tools.items() if b.isVisible()}
+    assert win.home_find.isVisible() and shown() == set(HOME_TOOLS)
+    win.home_find.setText("rotate")               # nu e printre cele 12 de sus
+    assert "rotate" in shown() and len(shown()) < 8 and not win.more_tools.isVisible()
+    shot(win, "cauta_rotate")
+    win.home_find.returnPressed.emit()
+    assert ran == ["rotate"]
+    win.home_find.setText("merge PDF")
+    win.home_find.returnPressed.emit()
+    assert ran[1:] == ["merge"]
+    win.home_find.setText("pdf")
+    shot(win, "cauta_pdf")
+    win.home_find.setText("zzzz")
+    win.home_find.returnPressed.emit()
+    assert not shown() and len(ran) == 2
+    win.home_find.clear()
+    assert shown() == set(HOME_TOOLS) and win.more_tools.isVisible()
+    win.more_tools.click()
+    win.home_find.setText("stamp")
+    win.home_find.clear()
+    assert shown() == set(win.home_tools)         # lista întreagă rămâne deschisă dacă era
+    win.more_tools.click()
+
+
+def test_version_in_the_corner(win, tmp_path):
+    from leetpdf import __version__
+    win.activate(None)
+    v = win.home_version
+    assert v.isVisible() and v.text() == f"v{__version__}"
+    at = v.mapTo(win, v.rect().bottomRight())
+    assert win.width() - at.x() < 40 and win.height() - at.y() < 40
+    shot(win, "versiune_acasa")
+    win.open(text_pdf(tmp_path / "a.pdf", 1))
+    ready(win)
+    wait(win.version.isVisible)
+    assert win.version.text() == v.text()
+    assert not win.version.geometry().intersects(win.brand.geometry())
+    shot(win, "versiune")
 
 
 def test_about_shows_license_and_uninstalls_only_after_confirmation(win, monkeypatch):

@@ -56,6 +56,7 @@ QDialog {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {title}, stop
 #banner QLabel {{ background: transparent; }}
 #cardTitle {{ color: {text}; font-weight: 600; font-size: 10.5pt; background: transparent; }}
 #cardText {{ color: {muted}; font-size: 9pt; background: transparent; }}
+#version {{ color: {muted}; font-size: 8pt; background: transparent; }}
 #recent {{ background: transparent; border: 0; border-radius: 12px; text-align: left; padding: 9px 12px; color: {text}; }}
 #recent:hover {{ background: {card2}; }}
 #thumbs {{ background: transparent; border: 0; color: {muted}; outline: 0; }}

@@ -28,6 +28,7 @@ Procesele auxiliare urmăresc procesul principal și se închid odată cu el, ch
 | `core/docs.py` | deschidere, reparare, salvare atomică, pagini, conversii, compresie |
 | `core/session.py` | copia de lucru, undo/redo |
 | `core/ocr.py` | preprocesare, recunoaștere, strat invizibil |
+| `core/leftover.py` | a doua citire: text sărit lângă sigle, pe benzi colorate și pe poze |
 | `core/stamps.py` | ștampile, câmpuri dinamice, preset-uri |
 | `core/edit.py` | text, redactare, căutare |
 | `core/enhance.py` | îmbunătățire clasică și AI |

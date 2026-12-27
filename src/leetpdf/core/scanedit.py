@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import io
 import os
+import unicodedata
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
@@ -26,25 +28,153 @@ CANDIDATES = [f if "." in f else f + ".ttf" for f in (
     "georgia georgiab georgiai georgiaz segoeui segoeuib segoeuii segoeuiz tahoma tahomabd "
     "GARA GARABD GARAIT trebuc trebucbd trebucit trebucbi consola consolab comic comicbd impact pala palab palai "
     "constan constanb constani corbel corbelb candara candarab framd BOOKOS BOOKOSB BKANT CENTURY GOTHIC GOTHICB "
+    "GOTHICI GOTHICBI TCCM____ TCCB____ segoeuil segoeuisl calibril "
     "ARIALN ARIALNB bahnschrift micross sylfaen lucon").split()]
+_KIN = ("arialn", "arial", "times", "calibri", "cambria", "cour", "verdana", "georgia", "segoeui", "tahoma", "gara", "trebuc",
+        "consola", "comic", "pala", "constan", "corbel", "candara", "bookos", "gothic", "tcc")
 
 
-@lru_cache(maxsize=256)
+MINE = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Fonts"      # instalate doar pentru utilizatorul acesta
+
+
+def _path(name):
+    p = FONTS / name
+    return p if p.exists() else MINE / name
+
+
+@lru_cache(maxsize=1)
+def _installed():
+    """Toate fonturile de pe calculator care au litere latine sau chirilice obișnuite, cu cele cunoscute la început."""
+    have = {p.name.lower(): p.name for d in (FONTS, MINE) if d.is_dir() for p in d.iterdir() if p.suffix.lower() in (".ttf", ".otf", ".ttc")}
+    known = [have.pop(c.lower()) for c in CANDIDATES if c.lower() in have]
+    return known, sorted(have.values())
+
+
+@lru_cache(maxsize=2048)
+def _letters(name):
+    """Semnele pe care le are fontul; niciunul dacă fișierul nu poate fi folosit."""
+    try:
+        return frozenset(pymupdf.Font(fontfile=str(_path(name))).valid_codepoints()) if _rough(name, "Hn")[1] > .3 else frozenset()
+    except Exception:
+        return frozenset()
+
+
+@lru_cache(maxsize=8192)
+def _rough(name, text):
+    """(lățimea, înălțimea) cernelii, repede: numai pentru alegerea fonturilor care merită comparate."""
+    a, b, c, d = _font(name, 100).getmask(text, "L").getbbox() or (0, 0, 1, 1)
+    return (c - a) / 100, (d - b) / 100
+
+
+def _faces(tone, words, family, S, lean=0):
+    """Fonturile de încercat: cele obișnuite și, dintre celelalte instalate, cele cu proporțiile cuvintelor de pe foaie."""
+    known, others = _installed()
+    if family:
+        return [n for n in (*known, *others) if _family(n) == family]
+    long = [w for w in words if len(w["text"]) > 2]
+    if not long:
+        return known
+    across, tall = [], []                                               # înălțimea cernelii: deosebește fonturi cu aceleași lățimi
+    for w in long:
+        y0 = max(0, int(w["base"] - 1.1 * S))
+        c = tone[y0:int(w["base"] + .4 * S), max(0, int(w["x0"])):int(w["x1"]) + 1]
+        if lean and c.size:                                 # literele se îndreaptă, apoi se măsoară ca oricare altele
+            c = cv2.warpAffine(c, np.array([[1, lean, -lean * (w["base"] - y0)], [0, 1, 0]], float), c.shape[::-1], flags=cv2.INTER_LINEAR)
+        cols = np.flatnonzero((c > .5).any(axis=0)) if c.size else []
+        across.append(cols[-1] - cols[0] + 1 if lean and len(cols) else max(w["x1"] - w["x0"], 1))
+        rows = np.flatnonzero((c > .5).any(axis=1)) if c.size else []
+        at = int(w["base"] - .3 * S) - y0                   # doar rândurile legate de mijlocul literelor
+        lo = hi = at
+        have = set(int(v) for v in rows)
+        gap = max(1, int(.12 * S))
+        while any(lo - g in have for g in range(1, gap + 1)):
+            lo = next(lo - g for g in range(gap, 0, -1) if lo - g in have)
+        while any(hi + g in have for g in range(1, gap + 1)):
+            hi = next(hi + g for g in range(gap, 0, -1) if hi + g in have)
+        tall.append(max(hi - lo + 1, 1))
+    want, need = np.log(across), {ord(_bare(c)) for w in long for c in w["text"]}
+    near = []
+    for n in (*known, *others):
+        if need <= _letters(n):
+            box = np.log(np.maximum([_rough(n, _spell(n, w["text"])) for w in long], .01))
+            d, e = box[:, 0] - want, box[:, 1] - np.log(tall)
+            off = np.sort(np.abs(d - np.median(d)))
+            off = off[:-1] if len(off) > 3 else off         # un cuvânt din patru poate fi citit greșit
+            z = float(np.exp(np.median(e) - np.median(d)))
+            near.append((float(off.mean()) + .5 * abs(np.log(z)), n, float(np.exp(-np.median(d))), z if z < .93 else 1.0))
+    near.sort()
+    # măsurile singure nu ajung (multe fonturi au aceleași proporții): formele se compară repede, la scară mică
+    q = min(1.0, 22 / S)
+    small = cv2.resize(tone, None, fx=q, fy=q, interpolation=cv2.INTER_AREA) if q < 1 else tone
+    small = cv2.GaussianBlur(small, (0, 0), .8)
+    look = [{**w, "x0": w["x0"] * q, "x1": w["x1"] * q, "base": w["base"] * q} for w in long[:3]]
+    usual, rank = set(known), []
+    for v, n, size, z in near[:140]:
+        seen = sum(_find(small, w, (n, z, lean), size / z * q, S * q, .8)[0] * len(w["text"]) for w in look) / sum(len(w["text"]) for w in look)
+        rank.append((seen + .01 * (n in usual), n))
+    return [n for _, n in sorted(rank, reverse=True)[:22]]
+
+
+def _plain(c):
+    """ș/ț cu virgulă lipsesc din multe fonturi, care au însă semnul cu sedilă."""
+    return {"ș": "ş", "ț": "ţ", "Ș": "Ş", "Ț": "Ţ"}.get(c, c)
+
+
+def _bare(c):
+    """Litera fără semn: ă -> a. Cu ea se poate compara un font căruia îi lipsește litera."""
+    return unicodedata.normalize("NFD", c)[0]
+
+
+def _has(name, text):
+    f = _letters(name)
+    return all(c == " " or ord(c) in f or ord(_plain(c)) in f or c in "șțȘȚ" and ord(_bare(c)) in f and 44 in f
+               for c in text)
+
+
+def _spell(name, text):
+    """Textul, cu literele pe care fontul chiar le are."""
+    f = _letters(name)
+    return "".join(next((x for x in (c, _plain(c), _bare(c)) if ord(x) in f), c) for c in text)
+
+
+def _lean(tone, words, S):
+    """Cât de înclinate sunt literele de pe foaie: la înclinarea potrivită, trăsăturile verticale se adună pe coloane."""
+    total = {}
+    for w in words:
+        y0, x0 = max(0, int(w["base"] - .75 * S)), max(0, int(w["x0"] - .2 * S))
+        c = tone[y0:int(w["base"]) + 1, x0:int(w["x1"] + .2 * S)]
+        if min(c.shape) < 6:
+            continue
+        for k in np.arange(-.03, .43, .03):
+            m = cv2.warpAffine(c, np.array([[1, k, -k * c.shape[0]], [0, 1, 0]], float), c.shape[::-1], flags=cv2.INTER_LINEAR)
+            total[k] = total.get(k, 0) + float((np.diff(m.sum(axis=0)) ** 2).sum())
+    best = max(total, key=total.get, default=0)
+    return round(float(best), 2) if best > .1 and total[best] > 1.15 * total[min(total, key=abs)] else 0
+
+
+def _family(file):
+    low = file.lower()
+    return next((k for k in _KIN if low.startswith(k)), low)
+
+
+@lru_cache(maxsize=1024)
 def _font(name, size):
-    return ImageFont.truetype(str(FONTS / name), size)
+    return ImageFont.truetype(str(_path(name)), size)
 
 
-@lru_cache(maxsize=64)
-def _glyphs(name):
-    return pymupdf.Font(fontfile=str(FONTS / name))
-
-
-# un „font” este (fișier, lățime): 0.85 = litere îngustate la 85%, cum fac multe programe ca să încapă textul
+# un „font” este (fișier, lățime, înclinare). Înclinarea e pentru cursivul făcut de programe din fontul drept. Lățimea: 0.85 = litere îngustate la 85%, cum fac multe programe ca să încapă textul
 
 @lru_cache(maxsize=4096)
 def _outline(face, text):
     # getbbox numără și marginea goală a literelor; aici contează numai cerneala
-    mask, (x, y) = _font(face[0], 400).getmask2(text, "L", anchor="ls")
+    mask, (x, y) = _font(face[0], 400).getmask2(_spell(face[0], text), "L", anchor="ls")
+    if face[2]:
+        mask, (x, y) = _font(face[0], 100).getmask2(_spell(face[0], text), "L", anchor="ls")
+        m = np.asarray(mask, np.uint8).reshape(mask.size[1], mask.size[0])
+        my, mx = np.nonzero(m > 60)
+        if len(mx):
+            at = mx + x - face[2] * (my + y)
+            return at.min() / 100 * face[1], (my.min() + y) / 100, (at.max() + 1) / 100 * face[1], (my.max() + 1 + y) / 100
     a, b, c, d = mask.getbbox() or (0, 0, 1, 1)
     return (a + x) / 400 * face[1], (b + y) / 400, (c + x) / 400 * face[1], (d + y) / 400
 
@@ -55,20 +185,40 @@ def _box(face, size, text):
 
 
 def _advance(face, size, text):
-    return _font(face[0], 400).getlength(text) * size / 400 * face[1]
+    return _font(face[0], 400).getlength(_spell(face[0], text)) * size / 400 * face[1]
 
 
 def _draw(face, size, text, pad):
     """(imagine 0..1, x-ul originii, linia de bază). Se desenează mare și se micșorează: literele nu se aliniază la pixeli."""
+    said, text = text, _spell(face[0], text)
     f, kx = _font(face[0], round(size * 4, 1)), 4 / face[1]
     x0, y0, x1, y1 = f.getbbox(text, anchor="ls")
-    x0, x1, y0, y1 = x0 / kx, x1 / kx, y0 / 4, y1 / 4
+    # ș/ț pe care fontul nu le are deloc: litera simplă și virgula fontului, pusă dedesubt
+    under = [i for i, (c, got) in enumerate(zip(said, text)) if c in "șțȘȚ" and got == _bare(c)]
+    if under:
+        p, q, r, t = f.getbbox(",", anchor="ls")
+        y1 = max(y1, .07 * size * 4 + t - q)
+    lean = face[2] * 4 / kx                          # cât se mută un punct pentru fiecare pixel deasupra liniei de bază
+    x0, x1, y0, y1 = x0 / kx - lean * max(y1 / 4, 0), x1 / kx - lean * min(y0 / 4, 0), y0 / 4, y1 / 4
     ox, oy = pad - int(np.floor(x0)), pad - int(np.floor(y0))
     w, h = ox + int(np.ceil(x1)) + pad, oy + int(np.ceil(y1)) + pad
     wide = round(w * kx)
     im = Image.new("L", (wide, h * 4), 0)
     ImageDraw.Draw(im).text((ox * wide / w, oy * 4), text, font=f, fill=255, anchor="ls")
-    return cv2.resize(np.asarray(im, np.float32) / 255, (w, h), interpolation=cv2.INTER_AREA), ox, oy
+    for i in under:
+        mid = f.getlength(text[:i]) + f.getlength(text[i]) / 2 - (p + r) / 2
+        ImageDraw.Draw(im).text((ox * wide / w + mid, oy * 4 + .07 * size * 4 - q), ",", font=f, fill=255, anchor="ls")
+    big = np.asarray(im, np.float32) / 255
+    if lean:
+        k = lean * (wide / w) / 4
+        big = cv2.warpAffine(big, np.array([[1, -k, k * oy * 4], [0, 1, 0]], float), big.shape[::-1], flags=cv2.INTER_LINEAR)
+    return cv2.resize(big, (w, h), interpolation=cv2.INTER_AREA), ox, oy
+
+
+def _inked(t, g):
+    """Mai multă sau mai puțină cerneală. Mai puțină înseamnă margini mai subțiri: miezul literei rămâne la fel de închis."""
+    t = np.clip(t, 0, 1)
+    return np.clip(t * g, 0, 1) if g >= 1 else t ** (1 / g ** 2)
 
 
 def _peak(m):
@@ -97,35 +247,66 @@ def _find(img, w, name, size, S, soft):
     return best, x + left + ox, y + top + oy
 
 
-def _match(tone, words, S, new):
+def _baseline(tone, real, face, size, S):
+    """Linia de bază se ia de pe tot rândul, nu doar de pe cuvintele înlocuite: [pantă, valoare]."""
+    soft = max(.8, .025 * S)
+    img = cv2.GaussianBlur(tone, (0, 0), soft)
+    found = [(w, *_find(img, w, face, size, S, soft)) for w in real]
+    good = [g for g in found if g[1] > .6 and len(g[0]["text"]) > 1] or found
+    x, y = np.array([(g[0]["x0"] + g[0]["x1"]) / 2 for g in good]), np.array([g[3] for g in good])
+    if len(good) > 2 and np.ptp(x) > 4 * S:
+        keep = np.abs(np.polyval(np.polyfit(x, y, 1), x) - y) < max(1, .04 * S)
+        if keep.sum() > 2:
+            return list(np.polyfit(x[keep], y[keep], 1))
+    return [0.0, float(np.median(y))]
+
+
+def _match(tone, words, S, new, focus=(), family=None):
     """Fontul de pe foaie: cuvintele vechi se desenează cu fiecare font și se compară cu cerneala reală.
+    focus: cuvintele înlocuite. Pe un rând amestecat, cuvântul nou ia stilul lor (aldin, cursiv), nu pe al vecinilor.
     -> (font, mărime, linia de bază [pantă, valoare], neclaritate, îngroșare, asemănare)"""
     real = [w for w in words if w["ink"]]
     pick = sorted((w for w in real if len(w["text"]) > 1), key=lambda w: w["x0"] - w["x1"])[:4] or real[:4]
+    mine = sorted((w for w in focus if w["ink"] and len(w["text"]) > 1), key=lambda w: w["x0"] - w["x1"])[:3]
+    if sum(len(w["text"]) for w in mine) > 2:
+        whole = _match(tone, words, S, new)
+        found = _match(tone, mine, S, new, family=_family(whole[0][0]))
+        if len(mine) < len(real) and found[-1] < .94:                  # un cuvânt scurt seamănă cu multe fonturi: altă familie doar dacă e clar
+            free = _match(tone, mine, S, new)
+            if free[-1] > max(found[-1], .3) + .04:
+                found = free
+        if found[-1] > .8:                         # sub atât, cuvântul a fost citit greșit: hotărăște rândul
+            size, base = found[1], _baseline(tone, real, found[0], found[1], S)
+            return found[0], size, base, *found[3:]
+        return whole
     soft = max(.8, .025 * S)
     img = cv2.GaussianBlur(tone, (0, 0), soft)
 
-    def score(name, size, wide):
+    lean = _lean(tone, pick, S)
+
+    def score(name, size, wide, slant=0):
         n = sum(len(w["text"]) for w in pick)
-        v = sum(_find(img, w, (name, wide), size, S, soft)[0] * len(w["text"]) for w in pick) / n
-        return v - .05 * abs(np.log(wide)), size, wide, name          # la egalitate, literele neîngustate
+        v = sum(_find(img, w, (name, wide, slant), size, S, soft)[0] * len(w["text"]) for w in pick) / n - .01 * bool(slant)
+        v -= .03 * name.startswith(("comic", "impact"))               # rar pe documente
+        return v - .05 * abs(np.log(wide)), size, wide, name, slant          # la egalitate, literele neîngustate
     ranking = []
-    for name in CANDIDATES:
-        if not pick or not (FONTS / name).exists():
-            continue
-        size = float(np.median([(w["x1"] - w["x0"]) / max(b[2] - b[0], .1) for w in pick for b in [_box((name, 1.0), 1, w["text"])]]))
-        tries = [score(name, size / z, z) for z in (1.0, .86) if .5 * S < size / z < 2.2 * S]
+    faces = [(n, 0) for n in (_faces(tone, pick, family, S) if pick else ())]
+    if lean:
+        faces += [(n, lean) for n in _faces(tone, pick, family, S, lean)]
+    for name, slant in faces:
+        size = float(np.median([(w["x1"] - w["x0"]) / max(b[2] - b[0], .1) for w in pick for b in [_box((name, 1.0, slant), 1, w["text"])]]))
+        tries = [score(name, size / z, z, slant) for z in (1.0, .86) if .5 * S < size / z < 2.2 * S]
         if tries:
             ranking.append(max(tries))
     ranking = sorted(ranking, reverse=True)[:12]
     for step in (.05, .025, .012, .006):
-        ranking = [max(r, *(score(r[3], r[1] * a, min(max(r[2] * b, .6), 1.4))
+        ranking = [max(r, *(score(r[3], r[1] * a, min(max(r[2] * b, .6), 1.4), r[4])
                             for a, b in ((1 - step, 1), (1 + step, 1), (1 - step, 1 + step), (1 + step, 1 - step)))) for r in ranking]
     flat = [0.0, float(np.median([w["base"] for w in words]))]
-    ranking = [r for r in sorted(ranking, reverse=True) if all(c == " " or _glyphs(r[3]).has_glyph(ord(c)) for c in new)]
+    ranking = [r for r in sorted(ranking, reverse=True) if _has(r[3], new)]
     fits = []
-    for value, size, wide, file in ranking[:5]:
-        name = file, wide
+    for value, size, wide, file, slant in ranking[:5]:
+        name = file, wide, slant
         if value < ranking[0][0] - .05:
             break
         found = [(w, *_find(img, w, name, size, S, soft)) for w in real]
@@ -144,7 +325,7 @@ def _match(tone, words, S, new):
         for w, _, gx, gy in sorted(good, key=lambda g: g[0]["x0"] - g[0]["x1"])[:3]:
             t, ox, oy = _draw(name, size, w["text"], 8)
             got = cv2.warpAffine(tone, np.array([[1, 0, gx - ox], [0, 1, gy - oy]], float), t.shape[::-1],
-                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+                                 flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
             near = cv2.dilate(t, np.ones((7, 7))) > .05
             pairs.append((t, np.where(near, got - (float(got[~near].mean()) if (~near).any() else 0), 0)))
         mass, power = sum(float(g.sum()) for _, g in pairs), sum(float((g ** 2).sum()) for _, g in pairs)
@@ -152,8 +333,8 @@ def _match(tone, words, S, new):
             if value < .9 and sigma > max(1.0, .032 * S):      # font doar asemănător: grosimea diferită nu e neclaritate
                 break
             soft_t = [cv2.GaussianBlur(t, (0, 0), sigma) for t, _ in pairs]
-            g = min(gains, key=lambda g: abs(sum(float(np.clip(t * g, 0, 1).sum()) for t in soft_t) - mass))
-            drawn = [np.clip(t * g, 0, 1) for t in soft_t]
+            g = min(gains, key=lambda g: abs(sum(float(_inked(t, g).sum()) for t in soft_t) - mass))
+            drawn = [_inked(t, g) for t in soft_t]
             worst = min(worst, sum(float(((d - r) ** 2).mean()) for d, (_, r) in zip(drawn, pairs)))
             off = abs(sum(float((d ** 2).sum()) for d in drawn) - power)
             if off < best[0]:
@@ -161,7 +342,7 @@ def _match(tone, words, S, new):
         fits.append((worst, name, size, base, best[1], best[2], value))
     if fits:                                     # normal sau aldin: hotărăște diferența de cerneală, nu doar forma
         return min(fits, key=lambda f: f[0])[1:]
-    return ("arial.ttf", 1.0), S, flat, .8, 1.0, 0.0
+    return ("arial.ttf", 1.0, 0), S, flat, .8, 1.0, 0.0
 
 
 def _diff(old, new):
@@ -190,6 +371,22 @@ def _grain(rest, clear):
 
 
 def retouch(arr, M, ln, new):
+    """Fiecare loc schimbat se lucrează separat, ca textul neatins dintre ele să rămână cu pixelii lui."""
+    old, fresh = [w[0] for w in ln["words"]], new.split()
+    spots = [o for o in SequenceMatcher(None, old, fresh, autojunk=False).get_opcodes() if o[0] != "equal"]
+    if len(spots) < 2 or len(spots) == len(old):
+        return _retouch(arr, M, ln, new)
+    worst = 1.0
+    for _, a, b, c, d in reversed(spots):                       # de la dreapta: pozițiile din stânga nu se mută
+        now = [w[0] for w in ln["words"]]
+        arr, placed, score = _retouch(arr, M, ln, " ".join(now[:a] + fresh[c:d] + now[b:]))
+        worst = min(worst, score)
+        placed = sorted(placed, key=lambda w: w[1])
+        ln = {**ln, "words": placed, "text": " ".join(w[0] for w in placed)}
+    return arr, placed, worst
+
+
+def _retouch(arr, M, ln, new):
     """arr: pixelii (H, W, 3); M: puncte din pagină -> pixeli.
     -> (pixelii noi, cuvintele rândului [(text, început, sfârșit)] în puncte de-a lungul lui, asemănarea fontului)"""
     u, o = pymupdf.Point(ln["dir"]), pymupdf.Point(ln["origin"])
@@ -204,6 +401,11 @@ def retouch(arr, M, ln, new):
     H = int(3 * S)
     A = np.array([[ex.x / k, -ey.x / k, 0], [ex.y / k, -ey.y / k, 0]], float)
     A[:, 2] = (p0.x, p0.y) - A[:, :2] @ (X0, Y0)
+    exact = float(np.abs(A[:, :2] - np.round(A[:, :2])).max()) < 1e-3
+    if exact:                                # rând drept: fâșia cade exact pe pixelii foii, deci nimic nu se înmoaie la mutare
+        A[:, :2], whole = np.round(A[:, :2]), np.round(A[:, 2])
+        X0, Y0 = (X0, Y0) + A[:, :2].T @ (A[:, 2] - whole)
+        A[:, 2] = whole
     # doar bucata atinsă din imagine
     ends = (A[:, :2] @ np.array([[0, W, W, 0], [0, 0, H, H]], float)).T + A[:, 2]
     cx, cy = np.maximum(np.floor(ends.min(0)).astype(int) - 2, 0)
@@ -212,7 +414,7 @@ def retouch(arr, M, ln, new):
         raise ValueError("The text on this scan is too small to be replaced.")
     part = arr[cy:dy, cx:dx].astype(np.float32)
     A[:, 2] -= (cx, cy)
-    strip = cv2.warpAffine(part, A, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    strip = cv2.warpAffine(part, A, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
     y0, y1, x1 = int(Y0 - .9 * S), int(Y0 + .3 * S), int(X0 + length)
     gray = strip[y0:y1, int(X0):max(x1, int(X0) + 2)].mean(axis=2)
     lo, hi = np.percentile(gray, (3, 97))
@@ -270,9 +472,9 @@ def retouch(arr, M, ln, new):
         own = np.flatnonzero(mine == i)
         if len(own):
             w.update(ink=True, x0=float(stat[own, 0].min()), x1=float((stat[own, 0] + stat[own, 2]).max()))
-    name, size, base, sigma, gain, score = _match(tone, words, S, new)
-
     p, q = _diff(old, fresh)
+    focus = words[p:len(words) - q] or words[max(0, p - 1):p]
+    name, size, base, sigma, gain, score = _match(tone, words, S, " ".join(fresh[p:len(fresh) - q]), focus)     # literele rămase pe loc nu contează
     middle, first = fresh[p:len(fresh) - q], len(words) - q
     other = (ink > 0) & (mine[label] < 0)
     tall = other[int(Y0 - .8 * S):int(Y0 + .15 * S)].sum(axis=0)
@@ -343,7 +545,7 @@ def retouch(arr, M, ln, new):
     add = np.zeros_like(strip)
     alpha = np.zeros((H, W), np.float32)
     pad = max(3, int(3 * sigma) + 1)
-    thin = max(.2, (sigma ** 2 - .2) ** .5) if sigma > .5 else .2     # cele două reeșantionări adaugă și ele neclaritate
+    thin = max(.05, max(sigma ** 2 - (0 if exact else .1), 0) ** .5)        # reeșantionările adaugă și ele neclaritate
     placed, x, slack = [(w["text"], w["x0"], w["x1"]) for w in everyone[:seg0] + everyone[seg1:]], left, strip - low
     for n, (w, wide) in enumerate(zip(row, long)):
         if "x0" in w:
@@ -360,17 +562,17 @@ def retouch(arr, M, ln, new):
                 calm = np.maximum(calm, cv2.warpAffine(m, T, (W, H), flags=cv2.INTER_LINEAR))
             placed.append((w["text"], to, to + (w["x1"] - w["x0"]) * slim * shrink))
         else:
-            face = name[0], name[1] * slim
+            face = name[0], name[1] * slim, name[2]
             im, ox, oy = _draw(face, size * shrink, w["text"], pad)
             a, _, b, _ = _box(face, size * shrink, w["text"])
             to = np.array([[1, 0, x - ox], [0, 1, np.polyval(base, x + b / 2) - oy]], float)
-            alpha = np.maximum(alpha, cv2.warpAffine(im, to, (W, H), flags=cv2.INTER_LINEAR))
+            alpha = np.maximum(alpha, cv2.warpAffine(im, to, (W, H), flags=cv2.INTER_CUBIC))
             placed.append((w["text"], x + a, x + b))
         x += (wide * slim + (between[n] if n < len(between) else 0)) * shrink
     if middle:
         own = np.isin(label, np.flatnonzero(mine >= 0)) & (tone > .97)
         color = low * (np.median(strip[own] / np.maximum(low[own], 1), axis=0) if own.sum() > 5 else .2)   # urmează umbra foii
-        alpha = np.clip(cv2.GaussianBlur(alpha, (0, 0), thin) * gain, 0, 1)[..., None]
+        alpha = _inked(cv2.GaussianBlur(alpha, (0, 0), thin), gain)[..., None]
         add += (color - low) * alpha
 
     size_px = (part.shape[1], part.shape[0])
@@ -403,6 +605,8 @@ def _reach(ln, new):
 
 def _single(doc, page, area):
     """Imaginea scanată, dacă poate fi modificată direct: una singură sub rând, simplă, nefolosită în altă parte."""
+    if sum(pymupdf.Rect(i["bbox"]).intersects(area) for i in page.get_image_info()) != 1:
+        return None                    # cu xrefs=True se decodează toate imaginile: secunde întregi pe o planșă
     hits = [i for i in page.get_image_info(xrefs=True) if pymupdf.Rect(i["bbox"]).intersects(area)]
     if len(hits) != 1 or not hits[0]["xref"] or hits[0]["has-mask"]:
         return None

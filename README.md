@@ -10,8 +10,8 @@ Everything runs on your computer: no cloud, no account, no telemetry, no ads.</p
 
 ## What it does
 
-- **Edit text, even on scans.** Click a line, change it. On scanned pages, LeetPDF imitates the original letters and paper.
-- **OCR.** Makes scans searchable and copyable, in English and Romanian.
+- **Edit text, even on scans.** Click a line, change it. On scanned pages, LeetPDF looks for the matching font among those installed on your PC and imitates its size, weight, slant, color and the paper.
+- **OCR.** Makes scans searchable and copyable, in English, Romanian, Bulgarian, French, German, Italian and Spanish. Also reads text on photos, posters, dark screenshots and large drawing sheets, even when the page mixes real text with pictures. Printed text only, not handwriting.
 - **Enhance with AI.** Cleans up scans and sharpens images with a model that runs locally.
 - **Print preview that tells the truth.** Real sheet, real margins, and exactly what would be cut off.
 - **Page size always visible**, in A-format and millimeters.

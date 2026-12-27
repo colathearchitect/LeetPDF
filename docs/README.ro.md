@@ -38,6 +38,8 @@ leetpdf-cli enhance scan.pdf curat.pdf --mode document
 leetpdf-cli print   doc.pdf --printer "HP" --scale actual --duplex long
 ```
 
+Limbi pentru `--lang`: `ron`, `eng`, `bul`, `fra`, `deu`, `ita`, `spa`; mai multe deodată se leagă cu `+`.
+
 Unelte de așezare, conversie și verificare:
 
 ```text

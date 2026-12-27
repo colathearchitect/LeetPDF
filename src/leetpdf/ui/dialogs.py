@@ -107,14 +107,13 @@ PAGES = ("pages", "Pages", "text", "", "all, or e.g. 1-3, 7, 10-")
 
 
 def ocr(parent):
-    have = paths.ocr_languages()
-    langs = [(v, t) for v, t in (("ron+eng", "Romanian + English"), ("ron", "Romanian"), ("eng", "English"))
-             if all(p in have for p in v.split("+"))]
+    from ..core.ocr import language, languages
+    langs = list(languages().items())
     if not langs:
         QMessageBox.warning(parent, "OCR", "Missing language models. Run scripts\\setup.ps1.")
         return None
     return Form(parent, "Recognize Text (OCR)", [
-        ("lang", "Language", "choice", langs[0][0], langs), PAGES,
+        ("lang", "Language", "choice", language(), langs), PAGES,
         ("deskew", "Straighten skewed pages", "bool", True),
         ("despeckle", "Remove dust and speckles", "bool", True),
         ("contrast", "Correct shadows and contrast", "bool", True),

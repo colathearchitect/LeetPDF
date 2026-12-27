@@ -7,7 +7,7 @@ source code of each one, are in `licenses/SOURCES.txt`.
 | Component | Used for | License |
 |---|---|---|
 | PyMuPDF / MuPDF (Artifex Software) | PDF engine, includes the Tesseract OCR engine | AGPL v3 |
-| Tesseract `tessdata_fast` 4.1.0 (`eng`, `ron`) | text recognition models | Apache 2.0 |
+| Tesseract `tessdata_fast` 4.1.0 (`eng`, `ron`, `bul`, `fra`, `deu`, `ita`, `spa`) | text recognition models | Apache 2.0 |
 | Qt / PySide6 (The Qt Company) | interface, printing | LGPL v3 |
 | Real-ESRGAN `realesr-general-x4v3` (Xintao Wang) | AI image enhancement model | BSD 3-Clause |
 | ONNX Runtime (Microsoft) | runs the AI model | MIT |
